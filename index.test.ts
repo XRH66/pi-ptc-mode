@@ -23,7 +23,7 @@ function createCtx(branch: any[]) {
   const statuses: Record<string, string> = {};
   const notifications: Array<{ message: string; level?: string }> = [];
   const ctx: any = {
-    sessionManager: { getBranch: () => branch },
+    sessionManager: { getBranch: () => branch, getEntries: () => branch, getSessionId: () => "s1" },
     ui: {
       setStatus(key: string, value: string) {
         statuses[key] = value;
@@ -468,7 +468,8 @@ test("/ptc command, settings persistence and status display keep their behavior"
   await h.runCommand("");
   assert.equal(h.statuses.xh_ptc, "执行模式: 混合 PTC");
   assert.equal(h.entries.length, 0);
-  assert.equal(h.notifications.length, 0);
+  const shown = { message: "执行模式: 混合 PTC（跟随新会话默认）", level: "info" };
+  assert.deepEqual(h.notifications.splice(0), [shown, shown]);
 
   // unknown mode warns and changes nothing
   await h.runCommand("bogus");
@@ -519,4 +520,45 @@ test("/ptc command, settings persistence and status display keep their behavior"
     assert.equal(h.statuses.xh_ptc, `执行模式: ${label}`);
     assert.equal(h.entries[h.entries.length - 1].data.mode, mode);
   }
+});
+
+test("a settings file with a BOM keeps every key; a damaged one is left alone and the user is told", async (t) => {
+  const h = setup({});
+  t.after(h.cleanup);
+  await h.emit("session_start", {});
+  fs.writeFileSync(h.settingsPath, "\ufeff" + JSON.stringify({ defaultModel: "m", theme: "dark" }), "utf8");
+  await h.runCommand("only");
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")), { defaultModel: "m", theme: "dark", codemode: { mode: "only" } });
+  assert.equal(h.notifications.length, 0);
+
+  const damaged = '{ "defaultModel": "m", // note\n }';
+  fs.writeFileSync(h.settingsPath, damaged, "utf8");
+  await h.runCommand("hybrid");
+  assert.equal(h.statuses.xh_ptc, "执行模式: 混合 PTC");
+  assert.equal(fs.readFileSync(h.settingsPath, "utf8"), damaged);
+  assert.match(h.notifications[0].message, /没能存为新会话的默认/);
+  assert.deepEqual(fs.readdirSync(path.dirname(h.settingsPath)), ["settings.json"]);
+});
+
+test("off clears a leftover global only, so the next session does not start in pure PTC", async (t) => {
+  const h = setup({ settings: { codemode: { keep: 1, mode: "only" } } });
+  t.after(h.cleanup);
+  await h.emit("session_start", {});
+  await h.runCommand("off");
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")), { codemode: { keep: 1, mode: "on" } });
+});
+
+test("saving waits for the lock Pi holds and keeps what Pi wrote meanwhile", async (t) => {
+  const h = setup({ settings: {} });
+  t.after(h.cleanup);
+  await h.emit("session_start", {});
+  const lock = `${fs.realpathSync(h.settingsPath)}.lock`;
+  fs.mkdirSync(lock);
+  const pending = h.runCommand("only");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  fs.writeFileSync(h.settingsPath, '{"fromPi":1}', "utf8");
+  fs.rmdirSync(lock);
+  await pending;
+  assert.deepEqual(JSON.parse(fs.readFileSync(h.settingsPath, "utf8")), { fromPi: 1, codemode: { mode: "only" } });
+  assert.equal(fs.existsSync(lock), false);
 });

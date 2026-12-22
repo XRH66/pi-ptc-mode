@@ -6,10 +6,11 @@
 // stays intact. `codemode` stays active whenever it is registered; `off` blocks calls to it at
 // `tool_call`, and `only` appends a request-only hint through `context` (never written to the session log).
 
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { lastSessionRecord, recordBeforeFork } from "./sessionRecord.ts";
+import { readSettings, updateSettings } from "./settingsFile.ts";
 
 type PtcMode = "off" | "hybrid" | "only";
 
@@ -30,6 +31,9 @@ const ONLY_HINT =
 // Remember the hint decision made for each user message (by timestamp, or by original text when the
 // timestamp is missing) so the same message keeps the same hint on every request in its turn.
 const MAX_MESSAGE_ANCHORS = 1000;
+
+/** permission-mode asks here before it shows a confirm dialog, so nobody approves a call that is blocked anyway. */
+const TOOL_GATE_CHANNEL = "xh:tool-gate";
 
 export interface PtcModeOptions {
   /** Override the settings file location (defaults to ~/.pi/agent/settings.json). */
@@ -52,41 +56,37 @@ function normalizeMode(raw: unknown): PtcMode | null {
   return null;
 }
 
-function readSettingsFile(settingsPath: string): Record<string, unknown> {
-  try {
-    if (!fs.existsSync(settingsPath)) return {};
-    const parsed: unknown = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
+const parseMode = (data: { mode?: unknown }): PtcMode | null => normalizeMode(data.mode);
+
+function codemodeSettings(settings: Record<string, unknown>): Record<string, unknown> {
+  const value = settings.codemode;
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function writeSettingsCodemodeMode(mode: PtcMode, settingsPath: string): void {
-  try {
-    const settings = readSettingsFile(settingsPath);
-    const existing =
-      settings.codemode && typeof settings.codemode === "object" && !Array.isArray(settings.codemode)
-        ? { ...(settings.codemode as Record<string, unknown>) }
-        : {};
-    existing.mode = mode === "only" ? "only" : "on";
-    settings.codemode = existing;
-    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
-  } catch {
-    /* Persist failure should never break live session switching */
-  }
+/**
+ * Save the mode new sessions start in. Pi's setting only knows "on" and "only", so `off` is not stored itself;
+ * it just clears a leftover "only", which would otherwise bring pure PTC back in the next session.
+ */
+function saveDefaultMode(mode: PtcMode, settingsPath: string): Promise<void> {
+  return updateSettings(settingsPath, (settings) => {
+    const existing = codemodeSettings(settings);
+    if (mode === "off" && existing.mode !== "only") return false;
+    const next = mode === "only" ? "only" : "on";
+    if (existing.mode === next) return false;
+    settings.codemode = { ...existing, mode: next };
+    return true;
+  });
 }
 
 function readInitialModeFromSettings(pi: ExtensionAPI, settingsPath: string): PtcMode {
   // A registered codemode is kept active in every mode, so availability depends on registration.
   const registered = new Set(pi.getAllTools().map((tool) => tool.name));
   if (!registered.has(CODEMODE_TOOL)) return "off";
-  const settings = readSettingsFile(settingsPath);
-  const cm = settings.codemode as Record<string, unknown> | undefined;
-  return cm?.mode === "only" ? "only" : "hybrid";
+  try {
+    return codemodeSettings(readSettings(settingsPath)).mode === "only" ? "only" : "hybrid";
+  } catch {
+    return "hybrid"; // Pi reports a damaged settings.json itself.
+  }
 }
 
 function messageTimestamp(message: unknown): number | null {
@@ -160,7 +160,10 @@ function anchorMatches(anchor: MessageAnchor, message: unknown): boolean {
 }
 
 export default function ptcModeExtension(pi: ExtensionAPI, options?: PtcModeOptions) {
-  let currentMode: PtcMode = "off";
+  // What the user picked in this session. Without a pick the session follows the setting, read when it is needed, so
+  // it always matches what the web page reads from the same file.
+  let chosen: PtcMode | null = null;
+  let sessionId = "";
   const settingsPath = options?.settingsPath ?? SETTINGS_PATH;
   const anchors: MessageAnchor[] = [];
 
@@ -176,31 +179,32 @@ export default function ptcModeExtension(pi: ExtensionAPI, options?: PtcModeOpti
     pi.setActiveTools([...active, CODEMODE_TOOL]);
   }
 
-  function applyMode(mode: PtcMode, ctx: ExtensionContext, persistSettings: boolean): void {
-    currentMode = mode;
-    if (persistSettings && mode !== "off") {
-      writeSettingsCodemodeMode(mode, settingsPath);
-    }
+  const currentMode = (): PtcMode => chosen ?? readInitialModeFromSettings(pi, settingsPath);
+
+  function showStatus(ctx: ExtensionContext): void {
+    ctx.ui?.setStatus?.("xh_ptc", `执行模式: ${MODE_LABELS[currentMode()]}`);
+  }
+
+  function choose(mode: PtcMode, ctx: ExtensionContext): void {
+    chosen = mode;
+    pi.appendEntry(ENTRY_TYPE, { mode, updatedAt: new Date().toISOString() });
     // Mode switches themselves never call setActiveTools; only a missing registered codemode is added.
     ensureCodemodeActive();
-    ctx.ui?.setStatus?.("xh_ptc", `执行模式: ${MODE_LABELS[mode]}`);
+    showStatus(ctx);
   }
 
   function restore(ctx: ExtensionContext): void {
-    // `codemode` stays active in every mode, so settings can be resolved after it is made active.
     ensureCodemodeActive();
-    let saved: PtcMode | null = null;
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type === "custom" && entry.customType === ENTRY_TYPE && entry.data && typeof entry.data === "object") {
-        const parsed = normalizeMode((entry.data as { mode?: unknown }).mode);
-        if (parsed !== null) saved = parsed;
-      }
-    }
-    const resolved = saved ?? readInitialModeFromSettings(pi, settingsPath);
-    applyMode(resolved, ctx, false);
+    sessionId = ctx.sessionManager.getSessionId();
+    chosen = lastSessionRecord(ctx, ENTRY_TYPE, parseMode);
+    showStatus(ctx);
   }
 
-  pi.on("session_start", async (_event, ctx) => restore(ctx));
+  pi.on("session_start", async (event, ctx) => {
+    restore(ctx);
+    const inherited = recordBeforeFork(event, ENTRY_TYPE, parseMode);
+    if (inherited !== null && inherited !== chosen) choose(inherited, ctx);
+  });
   pi.on("session_tree", async (_event, ctx) => restore(ctx));
 
   // Keep `codemode` in the active tool list; never touch systemPromptOptions / its sections, so the
@@ -210,12 +214,13 @@ export default function ptcModeExtension(pi: ExtensionAPI, options?: PtcModeOpti
   });
 
   // `off`: block codemode calls while it stays in the active tool list. Other tools are untouched.
-  pi.on("tool_call", async (event) => {
-    if (currentMode !== "off") return undefined;
-    if ((event as any)?.toolName !== CODEMODE_TOOL) return undefined;
-    if (!hasRegisteredCodemode()) return undefined;
-    return { block: true, reason: OFF_BLOCK_REASON };
+  const blocks = (toolName: unknown): boolean => toolName === CODEMODE_TOOL && hasRegisteredCodemode() && currentMode() === "off";
+  pi.on("tool_call", async (event) => (blocks(event?.toolName) ? { block: true, reason: OFF_BLOCK_REASON } : undefined));
+  const unsubscribe = pi.events?.on?.(TOOL_GATE_CHANNEL, (query) => {
+    const q = query as { sessionId?: unknown; toolName?: unknown; reason?: string } | null;
+    if (q && !q.reason && q.sessionId === sessionId && blocks(q.toolName)) q.reason = OFF_BLOCK_REASON;
   });
+  pi.on("session_shutdown", async () => unsubscribe?.());
 
   // `only`: append a request-only hint to the last user message sent to the model. The session record
   // is not modified (no appendEntry / sendMessage). Each user message freezes its hint decision when
@@ -238,7 +243,7 @@ export default function ptcModeExtension(pi: ExtensionAPI, options?: PtcModeOpti
       const lastUser = list[lastUserIndex];
       const known = anchors.some((anchor) => anchorMatches(anchor, lastUser));
       if (!known) {
-        const hint = currentMode === "only" && hasRegisteredCodemode() ? ONLY_HINT : null;
+        const hint = currentMode() === "only" && hasRegisteredCodemode() ? ONLY_HINT : null;
         anchors.push({ timestamp: messageTimestamp(lastUser), text: originalUserText(lastUser), hint });
         while (anchors.length > MAX_MESSAGE_ANCHORS) anchors.shift();
       }
@@ -261,7 +266,7 @@ export default function ptcModeExtension(pi: ExtensionAPI, options?: PtcModeOpti
     handler: async (args, ctx) => {
       const arg = (args ?? "").trim().toLowerCase();
       if (arg === "" || arg === "status") {
-        ctx.ui?.setStatus?.("xh_ptc", `执行模式: ${MODE_LABELS[currentMode]}`);
+        ctx.ui?.notify?.(`执行模式: ${MODE_LABELS[currentMode()]}（${chosen === null ? "跟随新会话默认" : "本会话的选择"}）`, "info");
         return;
       }
       const next = normalizeMode(arg);
@@ -269,8 +274,14 @@ export default function ptcModeExtension(pi: ExtensionAPI, options?: PtcModeOpti
         ctx.ui?.notify?.(`不支持的模式「${arg}」，可选：/ptc off | hybrid | only | status`, "warning");
         return;
       }
-      pi.appendEntry(ENTRY_TYPE, { mode: next, updatedAt: new Date().toISOString() });
-      applyMode(next, ctx, true);
+      choose(next, ctx);
+      try {
+        await saveDefaultMode(next, settingsPath);
+      } catch (err) {
+        // The live session has switched already; only the default for new sessions is missing.
+        const reason = err instanceof Error ? err.message : String(err);
+        ctx.ui?.notify?.(`本会话已切换，但没能存为新会话的默认：${reason}`, "warning");
+      }
     },
   });
 }

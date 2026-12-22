@@ -18,6 +18,8 @@
 pi install git:github.com/XRH66/pi-ptc-mode
 ```
 
+更新：`pi update git:github.com/XRH66/pi-ptc-mode`。改动见 [CHANGELOG.md](CHANGELOG.md)。
+
 需要 Pi（`@earendil-works/pi-coding-agent`）1.10 或更高版本。在 Windows 11 x64 上开发与测试。
 依赖 Pi 1.10 自带的 `codemode` 扩展。
 

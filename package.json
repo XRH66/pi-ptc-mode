@@ -1,6 +1,6 @@
 {
   "name": "pi-ptc-mode",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Three-level switch for Pi's built-in codemode (programmatic tool calling) without breaking the prompt cache.",
   "license": "MIT",
   "type": "module",
@@ -22,6 +22,6 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "scripts": {
-    "test": "node --test index.test.ts"
+    "test": "node --test"
   }
 }
