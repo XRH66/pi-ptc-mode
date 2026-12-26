@@ -2,7 +2,7 @@
 // Real 3-tier PTC (Programmatic Tool Calling) controller backed by Pi 1.10+ built-in `codemode` extension.
 // Controlled via `/ptc [off|hybrid|only|status]` (zero LLM token cost, silent, persisted to ~/.pi/agent/settings.json & session branch).
 //
-// Batch 8: switching modes never changes the active tool list or the system prompt, so the cached prefix
+// Switching modes never changes the active tool list or the system prompt, so the cached prefix
 // stays intact. `codemode` stays active whenever it is registered; `off` blocks calls to it at
 // `tool_call`, and `only` appends a request-only hint through `context` (never written to the session log).
 

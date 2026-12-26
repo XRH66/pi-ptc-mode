@@ -1,5 +1,5 @@
 // starter-slice1/extensions/ptc-mode/index.test.ts
-// Unit tests for ptc-mode (Batch 8: switching modes no longer changes the active tool list or the system prompt).
+// Unit tests for ptc-mode: switching modes must not change the active tool list or the system prompt.
 // Run with: node --test starter-slice1/extensions/ptc-mode/index.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
